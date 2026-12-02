@@ -1,27 +1,280 @@
 ---
-title: "STAT 380 HMD Final Project"
+title: "Forecasting Older-Adult Mortality and Testing COVID-19 Distribution Shift"
 author: "Luke Shoemaker"
-format: html
-editor: visual
+format: pdf
+execute:
+  echo: false
+  warning: false
+  message: false
 ---
 
-## Quarto
-
-Quarto enables you to weave together content and executable code into a finished document. To learn more about Quarto see <https://quarto.org>.
-
-## Running Code
-
-When you click the **Render** button a document will be generated that includes both content and the output of embedded code. You can embed code like this:
-
 ```{r}
-1 + 1
+#| label: setup-and-wrangling
+library(tidyverse)
+library(knitr)
+
+theme_set(theme_minimal(base_size = 12))
+
+COUNTRIES = c("USA", "JPN", "SWE", "FRATNP", "POL")
+names(COUNTRIES) = COUNTRIES
+
+# Function that helps read and tidy the 1x1 input file 
+read_hmd_1x1 = function(country, filename, value_name){
+  path = file.path("data", country, filename)
+  
+  read_table(
+    path,
+    skip = 2,
+    na = ".",
+    col_types = cols(
+      Year = col_character(),
+      Age = col_character(),
+      Female = col_double(),
+      Male = col_double(),
+      Total = col_double()
+    )
+  ) %>%
+    select(Year, Age, Female, Male) %>%
+    pivot_longer(
+      cols = c(Female, Male),
+      names_to = "sex",
+      values_to = value_name
+    ) %>%
+    mutate(country = country)
+}
+
+# Import all three tables for the five countries
+deaths_raw = map(COUNTRIES, ~read_hmd_1x1(.x, "Deaths_1x1.txt", "deaths")) %>% bind_rows()
+exposures_raw = map(COUNTRIES, ~read_hmd_1x1(.x, "Exposures_1x1.txt", "exposure")) %>% bind_rows()
+mx_raw = map(COUNTRIES, ~read_hmd_1x1(.x, "Mx_1x1.txt", "mx")) %>% bind_rows()
+
+# Join into one table (Country x Year x Age x Sex)
+hmd_raw = mx_raw %>%
+  left_join(deaths_raw, by = c("country", "Year", "Age", "sex")) %>%
+  left_join(exposures_raw, by = c("country", "Year", "Age", "sex"))
+
+# Check for non-standard years (ex. territorial shifts like "1914-" / "1914+")
+nonstandard_years = hmd_raw %>% filter(!str_detect(Year, "^[0-9]{4}$"))
+cat("Rows with non-standard Year labes:", nrow(nonstandard_years), "\n")
+
+# Clean Year and Age columns ("110+" -> 110)
+hmd_clean = hmd_raw %>%
+  filter(str_detect(Year, "^[0-9]{4}$")) %>%
+  mutate(
+    year = as.integer(Year),
+    age = parse_number(Age),
+    country = factor(country, levels = COUNTRIES),
+    sex = factor(sex)
+  ) %>%
+  select(country, year, age, sex, deaths, exposure, mx)
+
+# Check the available year range for each country before filtering
+year_ranges = hmd_clean %>%
+  group_by(country) %>%
+  summarize(
+    min_year = min(year),
+    max_year = max(year),
+    total_rows = n(),
+    .groups = "drop"
+  )
+kable(year_ranges, caption = "Avaliable Years by Country (Before Filtering)")
+
+# Filter to the window of years 1960 to the latest shared year, and ages 50 to 95
+max_common_year = min(year_ranges$max_year)
+cat("Latest common year across all five countries:", max_common_year, "\n")
+
+hmd = hmd_clean %>%
+  filter(
+    year >= 1960,
+    year <= max_common_year,
+    age >= 50,
+    age <= 95
+  ) %>%
+  mutate(
+    log_mx = if_else(mx > 0, log(mx), NA_real_),
+    period = case_when(
+      year <= 2005 ~ "Train (1960-2005)",
+      year <= 2019 ~ "Test 1: Pre-COVID (2006-2019)",
+      TRUE ~ paste0("Test 2: COVID Shift (2020-", max_common_year, ")")
+    )
+  )
+
+# Check for missing or zero mortality rates in filtered subset
+cat("Filtered analysis rows:", nrow(hmd), "\n")
+cat("Missing or zero mx cells in ages 50-95:", sum(is.na(hmd$log_mx)), "\n")
+```
+```{r}
+#| label: summary-table
+read_life_table = function(country, filename, sex_label) { 
+  read_table(
+    file.path("data", country, filename),
+    skip = 2,
+    na = ".",
+    col_types = cols(Year = col_character(), Age = col_character(), .default = col_double())
+  ) %>%
+    filter(str_detect(Year, "^[0-9]{4}$")) %>%
+    mutate(
+      country = country,
+      sex = sex_label,
+      year = as.integer(Year),
+      age = parse_number(Age)
+    ) %>%
+    select(country, year, age, sex, ex)
+}
+
+e50_data = bind_rows(
+  map(COUNTRIES, ~ read_life_table(.x, "fltper_1x1.txt", "Female")) %>% bind_rows(),
+  map(COUNTRIES, ~ read_life_table(.x, "mltper_1x1.txt", "Male")) %>% bind_rows()
+) %>%
+  filter(age == 50, year >= 1960, year <= max_common_year)
+
+# Compact summary table comparing 1960, 2019 (pre-COVID), and 2021 (COVID peak)
+country_summary = hmd %>%
+  group_by(country) %>%
+  summarize(
+    cells = n(),
+    total_exposure_M = round(sum(exposure, na.rm = TRUE) / 1e6, 1),
+    mean_mx_1960 = round(mean(mx[year == 1960], na.rm = TRUE), 4),
+    mean_mx_2019 = round(mean(mx[year == 2019], na.rm = TRUE), 4),
+    mean_mx_2021 = round(mean(mx[year == 2021], na.rm = TRUE), 4),
+    .groups = "drop"
+  )
+
+kable(
+  country_summary,
+  col.names = c("Country", "Cells (1960-Max", "Exposure (Millions)", "Mean Mx (1960)", "Mean Mx (2019)", "Mean Mx (2021)"),
+  caption = "Overview of Filtered HMD Sample (Ages 50-95)"
+)
 ```
 
-You can add options to executable code like this
-
 ```{r}
-#| echo: false
-2 * 2
+#| label: eda-figures
+#| fig-width: 9
+#| fig-height: 5.5
+
+# Figure 1: Log mortality trajectories for 3 benchmark ages (Females and Males)
+fig_trends = hmd %>%
+  filter(age %in% c(50, 70, 85)) %>%
+  mutate(age_label = paste("Age", age)) %>%
+  ggplot(aes(x = year, y = log_mx, color = country)) +
+  geom_line(linewidth = 0.8) +
+  geom_vline(xintercept = 2005.5, linetype = "dashed", color = "gray35") +
+  geom_vline(xintercept = 2019.5, linetype = "dotted", color = "red", linewidth = 0.8) +
+  facet_grid(age_label ~ sex, scales = "free_y") +
+  labs(
+    title = "Older Adult Log Mortality Rates Across Five Countries (1960-2023)",
+    subtitle = "Dashed line = Train/Test cutoff (2005), Red dotted line = COVID-19 shift (2020)",
+    x = "Year",
+    y = "Natural Log Mortality Rate, log(mx)",
+    color = "Country"
+  )
+
+fig_trends
+
+# Figure 2: Heat map (Male mortality surface, Ages 50-95)
+fig_heatmap = hmd %>%
+  filter(sex == "Male") %>%
+  ggplot(aes(x = year, y = age, fill = log_mx)) +
+  geom_tile() +
+  geom_vline(xintercept = 2005.5, linetype = "dashed", color = "white", linewidth = 0.5) +
+  geom_vline(xintercept = 2019.5, linetype = "dotted", color = "white", linewidth = 0.6) +
+  facet_wrap(~ country, ncol = 3) +
+  scale_fill_viridis_c(option = "magma", direction = -1) +
+  labs(
+    title = "Male Mortality Heat Map (Ages 50-95)",
+    subtitle = "Darker colors indicate higher mortality, white lines mark 2005 split and 2020 shock",
+    x = "Year",
+    y = "Age",
+    fill = "log(mx)"
+  )
+
+fig_heatmap
+```
+```{r}
+#| label: preliminary models
+# Keep complete log_mx rows and split by year
+model_data = hmd %>% filter(!is.na(log_mx))
+
+train = model_data %>% filter(year <= 2005)
+test_pre = model_data %>% filter(year >= 2006, year <= 2019)
+test_covid = model_data %>% filter(year >= 2020, year <= 2022)
+
+# Baseline: carry forward each Country x Sex x Age's 2005 log(mx)
+baseline_2005 = train %>%
+  filter(year == 2005) %>%
+  select(country, sex, age, pred_naive = log_mx)
+
+# Model 1: Simple additive log-linear model
+model_additive = lm(log_mx ~ age + year + sex + country, data = train)
+
+# Model 2: Interaction log-linear model (country-, sex-, and age-specific time trends)
+model_interact = lm(
+  log_mx ~ age * year + country * year + sex * year + country * age + country * sex,
+  data = train
+)
+
+# Function to help attach predictions and find the RMSE / MAE
+evaluate_split = function(df, split_name) {
+  df %>%
+    left_join(baseline_2005, by = c("country", "sex", "age")) %>%
+    mutate(
+      pred_additive = predict(model_additive, newdata = .),
+      pred_interact = predict(model_interact, newdata = .)
+    ) %>%
+    pivot_longer(
+      cols = starts_with("pred_"),
+      names_to = "model",
+      values_to = "pred"
+    ) %>%
+    mutate(
+      model = recode(
+        model,
+        pred_naive = "Naive (2005 Persistence)",
+        pred_additive = "Model 1: Additive LM",
+        pred_interact = "Model 2: Interaction LM"
+      ),
+      error = log_mx - pred,
+      split = split_name
+    )
+}
+
+eval_all = bind_rows(
+  evaluate_split(test_pre, "Pre-COVID Test (2006-2019)"),
+  evaluate_split(test_covid, "COVID Shift (2020-2022)")
+)
+
+# RMSE and MAE comparison table
+overall_metrics = eval_all %>%
+  group_by(split, model) %>%
+  summarize(
+    RMSE = round(sqrt(mean(error^2)), 4),
+    MAE = round(mean(abs(error)), 4),
+    Mean_Bias = round(mean(error), 4),
+    .groups = "drop"
+  )
+
+kable(overall_metrics, caption = "Out-of-Sample Forecast Accuracy: Pre-COVID vs. COVID Distribution Shift")
+
+# Country breakdown for Model 2 (this shows who experienced the biggest shock from COVID)
+country_shock = eval_all %>%
+  filter(model == "Model 2: Interaction LM") %>%
+  group_by(country, split) %>%
+  summarize(
+    RMSE = round(sqrt(mean(error^2)), 4),
+    Mean_Bias = round(mean(error), 4),
+    .groups = "drop"
+  )
+
+kable(country_shock, caption = "Model 2 Forecast Error by Country (Positive Bias = Observed Mortality Higher Than Forecast)")
 ```
 
-The `echo: false` option disables the printing of code (only output is displayed).
+
+
+
+
+
+
+
+
+
+
